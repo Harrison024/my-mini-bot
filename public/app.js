@@ -178,7 +178,7 @@ function paintTasks() {
         <article class="task-item">
           <div>
             <strong>${task.title}</strong>
-            <small>${task.completed ? 'Completed' : `+${task.reward_points} points`}</small>
+            <small>${task.completed ? 'Completed' : `+${task.rewardPoints} points`}</small>
           </div>
           <button class="btn${done ? '' : ' btn-primary'}" data-task="${task.code}" ${done ? 'disabled' : ''}>
             ${done ? 'Done' : 'Claim'}
