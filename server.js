@@ -16,8 +16,13 @@ const { kvGet, kvSet } = await load('db.js');
 const { createBot, escapeHtml } = await load('bot.js');
 const {
   ADMIN_TELEGRAM_ID,
+  BONUS_DAYS,
+  BONUS_MAX,
+  BONUS_MIN,
+  GIVEAWAY_LIMIT,
   MIN_WITHDRAWAL,
   UNIT,
+  addCoins,
   addSupportMessage,
   claimTask,
   getActivity,
@@ -286,6 +291,14 @@ function sessionPayload(user, preview) {
     config: {
       unit: UNIT,
       minWithdrawal: MIN_WITHDRAWAL,
+      // The giveaway is advertised exactly as it is configured: a ceiling of
+      // $1,000, a seven-day window and the first 10,000 members.
+      giveaway: {
+        limit: GIVEAWAY_LIMIT,
+        maxBonus: BONUS_MAX,
+        minBonus: BONUS_MIN,
+        days: BONUS_DAYS,
+      },
       botUsername: kvGet('bot_username'),
       // Wallet linking and withdrawals live in the bot chat, never in the Mini App.
       botUrl: kvGet('bot_username') ? `https://t.me/${kvGet('bot_username')}` : null,
@@ -296,8 +309,7 @@ function sessionPayload(user, preview) {
   };
 }
 
-async function handleApi(req, res, url) {
-  const route = `${req.method} ${url.pathname}`;
+async function handleApi(req, res, url) {  const route = `${req.method} ${url.pathname}`;
 
   if (route === 'GET /api/health') {
     return sendJson(res, 200, {
@@ -332,6 +344,24 @@ async function handleApi(req, res, url) {
     const auth = requireUser(req, url, res);
     if (!auth) return undefined;
     return sendJson(res, 200, sessionPayload(auth.user, auth.preview));
+  }
+
+  // Tapping the coin. The server owns the balance, so a tap the client never sent
+  // cannot be counted, and the bonus is never touched here.
+  if (route === 'POST /api/tap') {
+    const auth = requireUser(req, url, res);
+    if (!auth) return undefined;
+    const body = await readJson(req);
+    const gate = checkTapRate(auth.user.id);
+    if (!gate.ok) return sendJson(res, 429, { ok: false, error: 'too_many_taps', retryAfterMs: gate.retryAfterMs });
+    const result = addCoins(auth.user.id, body.count ?? 1);
+    if (!result.ok) return sendJson(res, 400, { ok: false, error: result.error });
+    return sendJson(res, 200, {
+      ok: true,
+      coinBalance: result.coinBalance,
+      taps: result.taps,
+      bonus: result.bonus,
+    });
   }
 
   if (route === 'POST /api/tasks/claim') {
