@@ -111,11 +111,23 @@ try {
   const user = first.data?.user;
   check('session 200', first.status === 200, `status ${first.status}`);
   check('user auto-registered with Telegram id', Boolean(user?.telegramId));
+  // The giveaway assigns a random Active bonus inside the advertised range, with
+  // a seven-day window, and starts the tapping balance at zero.
+  const bonus = user?.bonus;
   check(
-    'welcome bonus between 5,000 and 10,000 Active',
-    user?.activeBalance >= 5000 && user?.activeBalance <= 10000,
-    String(user?.activeBalance),
+    'giveaway bonus assigned between $25 and $1,000',
+    Number(bonus?.amount) >= 25 && Number(bonus?.amount) <= 1000,
+    String(bonus?.amount),
   );
+  check('bonus labelled ACTIVE', bonus?.label === 'ACTIVE' && bonus?.status === 'Active', `${bonus?.label} / ${bonus?.status}`);
+  check(
+    'bonus expires in about seven days',
+    Math.abs(new Date(bonus?.expiresAt).getTime() - Date.now() - 7 * 86400000) < 3600000,
+    String(bonus?.expiresAt),
+  );
+  check('coin balance starts at zero', user?.coinBalance === 0, String(user?.coinBalance));
+  check('tapping balance is separate from the bonus', user?.activeBalance === 0, String(user?.activeBalance));
+  check('countdown is exposed', /^\d+d \d+h \d+m \d+s$/.test(bonus?.countdown || ''), String(bonus?.countdown));
   check('unique referral code assigned', /^CV[A-Z0-9]{5}$/.test(user?.referralCode || ''), user?.referralCode);
   check('signup bonus recorded in activity', (first.data?.activity || []).some((a) => a.kind === 'signup_bonus'));
   check('unit label matches the configured currency', first.data?.config?.unit === UNIT, String(first.data?.config?.unit));
@@ -129,7 +141,39 @@ try {
   );
   check('referral code stable', second.data?.user?.referralCode === user?.referralCode);
 
-  console.log('\n[4] tasks and duplicate reward guard');
+  console.log('\n[4] tapping credits the Coinvera Balance only');
+  const beforeTaps = await api('/api/session');
+  const tapped = await api('/api/tap', { method: 'POST', body: { count: 5 } });
+  check('tap accepted', tapped.status === 200 && tapped.data?.ok === true, `status ${tapped.status}`);
+  check(
+    'five taps credited to the coin balance',
+    tapped.data?.coinBalance === (beforeTaps.data?.user?.coinBalance || 0) + 5,
+    String(tapped.data?.coinBalance),
+  );
+  check('tap counter increased', tapped.data?.taps === (beforeTaps.data?.user?.taps || 0) + 5, String(tapped.data?.taps));
+  check('tapping left the bonus untouched', tapped.data?.bonus?.amount === beforeTaps.data?.user?.bonus?.amount);
+
+  const afterTaps = await api('/api/session');
+  check(
+    'tapping never changes the Active balance',
+    afterTaps.data?.user?.activeBalance === beforeTaps.data?.user?.activeBalance,
+    String(afterTaps.data?.user?.activeBalance),
+  );
+  check(
+    'both balances are reported separately',
+    Number.isFinite(afterTaps.data?.user?.coinBalance) && Number.isFinite(afterTaps.data?.user?.bonus?.amount),
+  );
+
+  const bigTap = await api('/api/tap', { method: 'POST', body: { count: 500 } });
+  check(
+    'a tap batch is capped per request',
+    (bigTap.data?.coinBalance || 0) - (tapped.data?.coinBalance || 0) <= 50,
+    String(bigTap.data?.coinBalance),
+  );
+  const zeroTap = await api('/api/tap', { method: 'POST', body: { count: 0 } });
+  check('zero taps rejected', zeroTap.status === 400, `status ${zeroTap.status}`);
+
+  console.log('\n[5] tasks and duplicate reward guard');
   const openTask = (second.data?.tasks || []).find((t) => t.code === 'read_guide');
   check('seeded tasks returned', (second.data?.tasks || []).length >= 4);
   const claimed = await api('/api/tasks/claim', { method: 'POST', body: { code: 'read_guide' } });
