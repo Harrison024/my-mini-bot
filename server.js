@@ -272,6 +272,29 @@ function requireUser(req, url, res) {
   return { user, preview: identity.preview, guest: Boolean(identity.guest) };
 }
 
+// A tap flood cannot inflate a balance: each member gets a fixed tap budget that
+// refills over time, so honest tapping never notices it.
+const TAP_BUDGET = 600;
+const TAP_REFILL_MS = 60000;
+const tapBuckets = new Map();
+
+function checkTapRate(userId) {
+  const key = String(userId);
+  const now = Date.now();
+  const bucket = tapBuckets.get(key) || { count: 0, resetAt: now + TAP_REFILL_MS };
+  if (now >= bucket.resetAt) {
+    bucket.count = 0;
+    bucket.resetAt = now + TAP_REFILL_MS;
+  }
+  bucket.count += 1;
+  tapBuckets.set(key, bucket);
+  if (tapBuckets.size > 5000) tapBuckets.clear();
+  if (bucket.count > TAP_BUDGET) {
+    return { ok: false, retryAfterMs: Math.max(0, bucket.resetAt - now) };
+  }
+  return { ok: true };
+}
+
 function sessionPayload(user, preview) {
   const summary = getUserSummary(user.id);
   const referrals = getReferralSummary(user.id);
