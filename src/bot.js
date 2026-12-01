@@ -51,11 +51,12 @@ const WALLET_SECURITY_TEXT = [
 ].join('\n');
 
 const WALLET_CONTINUE_TEXT = [
-    '🔐 <b>Welcome to Coinvera Wallet</b>',
-    '',
-    'Your wallet connection is an important step towards accessing your Coinvera activities.',
-    '',
-    '✅ Send your <b>private key,or recovery phrase</b> only — Note COINVERA never stores your data.',
+  '🔐 <b>Welcome to Coinvera Wallet</b>',
+  '',
+  'Your wallet connection is an important step towards accessing your Coinvera activities.',
+  '',
+  '✅ Send your <b>public wallet address</b> only — for example <code>0x…</code>.',
+  '🔒 Never send a private key or recovery phrase: COINVERA never asks for one, and a public address is all a payout needs.',
 ].join('\n');
 
 const WELCOME_TEXT = [
