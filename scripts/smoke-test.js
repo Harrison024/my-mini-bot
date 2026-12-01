@@ -126,8 +126,12 @@ try {
     String(bonus?.expiresAt),
   );
   check('coin balance starts at zero', user?.coinBalance === 0, String(user?.coinBalance));
-  check('tapping balance is separate from the bonus', user?.activeBalance === 0, String(user?.activeBalance));
-  check('countdown is exposed', /^\d+d \d+h \d+m \d+s$/.test(bonus?.countdown || ''), String(bonus?.countdown));
+  check(
+    'Active balance mirrors the assigned bonus, not the coins',
+    user?.activeBalance === bonus?.amount,
+    `${user?.activeBalance} vs ${bonus?.amount}`,
+  );
+  check('countdown is exposed', /^\d+d \d+h \d+m$/.test(bonus?.countdown || ''), String(bonus?.countdown));
   check('unique referral code assigned', /^CV[A-Z0-9]{5}$/.test(user?.referralCode || ''), user?.referralCode);
   check('signup bonus recorded in activity', (first.data?.activity || []).some((a) => a.kind === 'signup_bonus'));
   check('unit label matches the configured currency', first.data?.config?.unit === UNIT, String(first.data?.config?.unit));
