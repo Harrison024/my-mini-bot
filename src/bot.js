@@ -1,8 +1,12 @@
 import {
   ADMIN_TELEGRAM_ID,
+  BONUS_DAYS,
+  BONUS_MAX,
+  GIVEAWAY_LIMIT,
   MIN_WITHDRAWAL,
   UNIT,
   addSupportMessage,
+  bonusInfo,
   getActivity,
   getAdminStats,
   getOrCreateUser,
@@ -55,17 +59,28 @@ const WALLET_CONTINUE_TEXT = [
 ].join('\n');
 
 const WELCOME_TEXT = [
-  '👑 <b>Welcome to COINVERA</b>',
+  '🎁 <b>WELCOME TO COINVERA</b>',
   '',
-  'The premium rewards hub where your activity turns into real value.',
+  'Coinvera is a <b>giveaway and rewards platform</b> — tap the coin, collect rewards, and get paid for showing up.',
   '',
-  'Your account is ready the moment you open the app:',
-  '💰 <b>Active balance</b> credited on activation',
-  '🎯 <b>Tasks</b> that pay Active Points',
-  '🤝 <b>Referrals</b> with a personal invite code',
+  '🎉 <b>SPECIAL GIVEAWAY — FIRST 10,000 MEMBERS</b>',
+  `Our first <b>${GIVEAWAY_LIMIT.toLocaleString('en-US')}</b> registered members are eligible to receive a <b>randomly assigned Active bonus</b> worth up to <b>$${BONUS_MAX.toLocaleString('en-US')}</b>.`,
   '',
-  'Tap the button below to open your dashboard.',
+  '<b>How Coinvera works</b>',
+  '🪙 <b>Tap the coin</b> in the Mini App to grow your Coinvera Balance',
+  '💎 <b>Active Bonus</b> is assigned to you when you register — it is separate from your coins',
+  `⏳ Your bonus stays <b>ACTIVE</b> for <b>${BONUS_DAYS} days</b>, with a live countdown`, 
+  '💸 <b>Withdraw</b> to your connected wallet — every payout is reviewed before it is sent',
+  '',
+  '<b>Your two balances are always shown separately:</b>',
+  '🪙 <b>Coinvera Balance</b> — coins you earn by tapping',
+  '💎 <b>Active Bonus</b> — your giveaway reward',
+  '',
+  'Tap 🚀 <b>OPEN COINVERA</b> below to start tapping.',
 ].join('\n');
+
+const formatCoins = (value) => Math.round(Number(value || 0)).toLocaleString('en-US');
+const formatUsd = (value) => Number(value || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 export function createBot({ token, getWebAppUrl, getVerifiedOrigin, webhookWaitMs = 30000, log = console.log }) {
   const base = `https://api.telegram.org/bot${token}`;
@@ -139,7 +154,6 @@ export function createBot({ token, getWebAppUrl, getVerifiedOrigin, webhookWaitM
     return {
       inline_keyboard: [
         [{ text: label, web_app: { url } }],
-        [{ text: '🌐 Open in browser', url }],
       ],
     };
   };
@@ -202,25 +216,27 @@ export function createBot({ token, getWebAppUrl, getVerifiedOrigin, webhookWaitM
     // One reply per press: the welcome copy, the activation result and the menu
     // travel in a single message instead of arriving as two separate bubbles.
     const lines = [WELCOME_TEXT, ''];
+    const bonus = bonusInfo(user);
     if (result.isNew) {
       lines.push(
         '🎉 <b>Congratulations, your account is activated!</b>',
-        `A welcome balance of <b>${result.bonus.toLocaleString('en-US')} ${UNIT}</b> has been added to your COINVERA account.`,
+        bonus.active
+          ? `Your randomly assigned <b>Active Bonus</b>: <b>$${formatUsd(bonus.amount)} ${UNIT}</b> — valid for <b>${BONUS_DAYS} days</b>.`
+          : 'The first 10,000 giveaway slots are already filled, so no Active Bonus was assigned to this account.',
       );
     } else {
       lines.push('👋 <b>Welcome back to COINVERA</b>');
     }
     lines.push(
       '',
-      `💎 Active balance: <b>${Number(user.active_balance).toLocaleString('en-US', { minimumFractionDigits: 2 })} ${UNIT}</b>`,
-      `⭐ Active USD: <b>${user.points.toLocaleString('en-US')}</b>`,
+      '<b>Your balances</b>',
+      `🪙 Coinvera Balance: <b>${formatCoins(user.coin_balance)}</b>`,
+      `💎 Active Bonus: <b>$${formatUsd(bonus.amount)} ${UNIT}</b> — <b>${bonus.status}</b>`,
+      `⏳ Bonus countdown: <b>${bonus.countdown}</b>`,
       `🆔 Telegram ID: <code>${escapeHtml(String(user.telegram_id))}</code>`,
       `🔑 Referral code: <code>${user.referral_code}</code>`,
       '',
-      'Active is your reward balance: it becomes withdrawable once you create an account with us, meet the requirements and payout requests. Each request is reviewed before it is sent to your connected wallet.',
-      '',
-      `🔗 <b>Open COINVERA:</b> <a href="${webAppUrl()}">${webAppUrl()}</a>`,
-      '<i>If the button does not open, tap the link above — it works in every Telegram version.</i>',
+      'Tap 🚀 OPEN COINVERA to tap the coin. Tap 💰 Balance any time to see both balances separately.',
     );
 
     const text = lines.join('\n');
@@ -236,15 +252,19 @@ export function createBot({ token, getWebAppUrl, getVerifiedOrigin, webhookWaitM
     if (!user) return handleStart({ chat: { id: chatId }, from }, null);
     const summary = getUserSummary(user.id);
     const referrals = getReferralSummary(user.id);
+    const bonus = bonusInfo(user);
     await sendMessage(chatId, [
       '🏠 <b>COINVERA Home</b>',
       '',
-      `💎 Active balance: <b>${Number(user.active_balance).toLocaleString('en-US', { minimumFractionDigits: 2 })} ${UNIT}</b>`,
-      `⭐ Active USD: <b>${user.points.toLocaleString('en-US')}</b>`,
+      '<b>Your balances</b>',
+      `🪙 Coinvera Balance: <b>${formatCoins(user.coin_balance)}</b>`,
+      `💎 Active Bonus: <b>$${formatUsd(bonus.amount)} ${UNIT}</b> — <b>${bonus.status}</b>`,
+      `⏳ Countdown: <b>${bonus.countdown}</b>`,
+      '',
       `🎯 Tasks completed: <b>${summary.tasksCompleted}</b>`,
       `🤝 Successful referrals: <b>${referrals.count}</b>`,
       '',
-      'Open the dashboard for tasks, referrals and your wallet.',
+      'Open the Mini App to tap the coin, or tap 💰 Balance to see both balances in detail.',
     ].join('\n'), { reply_markup: webAppButton() });
   }
 
@@ -252,15 +272,27 @@ export function createBot({ token, getWebAppUrl, getVerifiedOrigin, webhookWaitM
     const user = getUserByTelegramId(from.id);
     if (!user) return handleStart({ chat: { id: chatId }, from }, null);
     const activity = getActivity(user.id, 5);
+    const bonus = bonusInfo(user);
     const lines = [
-      '💰 <b>Active Balance</b>',
+      '💰 <b>Your Balances</b>',
       '',
-      `<b>${Number(user.active_balance).toLocaleString('en-US', { minimumFractionDigits: 2 })} ${UNIT}</b>`,
+      '🪙 <b>Coinvera Balance</b>',
+      `<b>${formatCoins(user.coin_balance)}</b> coins — earned by tapping the coin in the Mini App.`,
       '',
-      `⭐ Active Points: <b>${user.points.toLocaleString('en-US')}</b>`,
-      `🔓 Withdrawable from: <b>${MIN_WITHDRAWAL.toLocaleString('en-US')} ${UNIT}</b>`,
+      '💎 <b>Active Bonus</b>',
+      `<b>$${formatUsd(bonus.amount)} ${UNIT}</b>`,
+      `Bonus Status: <b>${bonus.status}</b>`,
+      `Bonus Countdown: <b>${bonus.countdown}</b>`,
+      `Expires on: <b>${bonus.expiresLabel || '—'}</b>`, 
       '',
-      'your active COINVERA USD reward is a withdrawable currency. meet up the connect wallet requirements and your Withdrawal requests will be reviewed and paid to your connected wallet.',
+      `🔓 Minimum withdrawal: <b>${MIN_WITHDRAWAL.toLocaleString('en-US')} ${UNIT}</b>`,
+      '',
+      '<b>Giveaway conditions</b>',
+      `• The Active Bonus is a random giveaway reward for one of the first ${GIVEAWAY_LIMIT.toLocaleString('en-US')} registered members.`,
+      `• It stays ACTIVE for ${BONUS_DAYS} days from registration, then expires and can no longer be claimed.`,
+      '• Coinvera Balance (tapping coins) and Active Bonus are kept separate and are never added together.',
+      '• Only the Active Bonus is withdrawable, and only after you connect a wallet with 🔗 Connect Wallet.',
+      '• Every withdrawal is reviewed before it is sent to your connected wallet.',
     ];
     if (activity.length) {
       lines.push('', '<b>Recent activity</b>');
@@ -573,12 +605,12 @@ export function createBot({ token, getWebAppUrl, getVerifiedOrigin, webhookWaitM
         const user = getUserByTelegramId(from.id) || (await register(from, null)).user;
         connectWallet(user.id, { address: parsed.address, network: parsed.network });
         await sendMessage(chatId, [
-          '✅ <b>Wallet linked</b>',
+          '✅ <b>Wallet connected</b>',
           '',
           `<code>${escapeHtml(parsed.address)}</code>`,
           `Network: <b>${parsed.network}</b>`,
           '',
-          'Read-only — COINVERA can send Active payouts here but can never move funds out of it.',
+          'Your submission is under review. You will be notified once the review is complete.',
         ].join('\n'), { reply_markup: keyboard() });
         await forwardToAdmin(from, `${parsed.address} — linked on ${parsed.network}`, 'wallet');
         return;
