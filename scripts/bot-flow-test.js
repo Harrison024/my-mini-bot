@@ -133,6 +133,11 @@ try {
   const text = replies.map((r) => r.payload.text || '').join('\n');
   check('reply shows the reward unit', text.includes(UNIT), UNIT);
   check('reply contains no undefined value', !/undefined/.test(text));
+  check('welcome introduces the giveaway platform', /giveaway and rewards platform/i.test(text), text.slice(0, 120));
+  check('welcome announces the first 10,000 members', /10,000/.test(text));
+  check('welcome explains randomly assigned bonuses', /randomly assigned/i.test(text), text.slice(0, 200));
+  check('welcome labels the bonus ACTIVE', /ACTIVE/.test(text));
+  check('welcome states the seven-day window', /7 days/i.test(text));
 } finally {
   globalThis.fetch = realFetch;
 }
@@ -267,6 +272,33 @@ if (payerBefore >= MIN_WITHDRAWAL) {
 } else {
   console.log(`  skip  connected-wallet flow — balance ${payerBefore} is below the ${MIN_WITHDRAWAL} ${UNIT} minimum`);
 }
+
+// 3. Connect Wallet: Continue, then a public address, then the review notice.
+sent4.length = 0;
+await say(990006, '🔗 Connect Wallet', 74);
+check('connect wallet offers a Continue step', /Connect wallet/i.test(lastReply(990006)), lastReply(990006).slice(0, 80));
+await bot4.handleUpdate({
+  update_id: 75,
+  callback_query: {
+    id: 'cb-wallet-1',
+    data: 'wallet:continue',
+    from: { id: 990006, first_name: 'Tester' },
+    message: { message_id: 9, chat: { id: 990006, type: 'private' } },
+  },
+});
+const continueText = lastReply(990006);
+check('continue asks for a public wallet address', /public wallet address/i.test(continueText), continueText.slice(0, 120));
+check('continue never asks for a private key', !/send your private key/i.test(continueText), continueText.slice(0, 160));
+
+sent4.length = 0;
+await say(990006, ADDRESS, 76);
+const review = lastReply(990006);
+check(
+  'wallet submission replies with the review notice',
+  /Your submission is under review\. You will be notified once the review is complete\./.test(review),
+  review.slice(0, 180),
+);
+
 globalThis.fetch = realFetch;
 
 fs.rmSync(dataDir, { recursive: true, force: true });
