@@ -349,6 +349,11 @@ export function requestWithdrawal(userId, { amount, address, network }) {
   const user = getUserById(userId);
   if (!user) return { ok: false, error: 'user_not_found' };
 
+  // No wallet means there is nowhere to pay: answer that first, before any
+  // amount complaint, so the bot can reply "There is no connected wallet".
+  const target = String(address || user.wallet_address || '').trim();
+  if (!target) return { ok: false, error: 'wallet_required' };
+
   // An expired bonus is no longer available, so it cannot be paid out.
   if (!bonusInfo(user).active) return { ok: false, error: 'bonus_expired' };
 
@@ -357,7 +362,6 @@ export function requestWithdrawal(userId, { amount, address, network }) {
   if (value < MIN_WITHDRAWAL) return { ok: false, error: 'amount_below_minimum' };
   if (value > user.active_balance) return { ok: false, error: 'insufficient_balance' };
 
-  const target = String(address || user.wallet_address || '').trim();
   const parsed = describeAddress(target);
   if (!parsed.ok) return { ok: false, error: parsed.error === 'address_missing' ? 'wallet_required' : parsed.error };
 
