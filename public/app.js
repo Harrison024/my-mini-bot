@@ -1,548 +1,488 @@
-const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-
-const TABS = ['home', 'balance', 'tasks', 'profile'];
-const state = {
-  data: null,
-  view: 'home',
-  busy: false,
-  initData: '',
-};
+// COINVERA Mini App — TapSwap-style tapping dashboard.
+// The server owns both balances: taps are batched and sent to /api/tap, and the
+// Active bonus is only ever displayed from the server payload.
 
 const $ = (id) => document.getElementById(id);
-const num = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
 
-function fmt(value) {
-  const n = Number(value || 0);
-  return num.format(Number.isInteger(n) ? n : Math.round(n * 100) / 100);
-}
+const state = {
+  session: null,
+  coin: 0,
+  taps: 0,
+  bonus: null,
+  pendingTaps: 0,
+  flushing: false,
+  view: 'home',
+  maxPerRequest: 50,
+};
 
-function money(value) {
-  return `${fmt(value)} Active`;
-}
+const tg = () => (window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null);
 
-function shortDate(iso) {
-  if (!iso) return '—';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '—';
-  return date.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
-}
-
-function toast(message, isError = false) {
-  const el = $('toast');
-  el.textContent = message;
-  el.classList.toggle('error', Boolean(isError));
-  el.classList.add('show');
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => el.classList.remove('show'), 3200);
-}
-
-function haptic(type = 'light') {
+function haptic(style = 'light') {
   try {
-    if (!tg || !tg.HapticFeedback) return;
-    if (type === 'success' || type === 'error') tg.HapticFeedback.notificationOccurred(type);
-    else tg.HapticFeedback.impactOccurred(type);
-  } catch { /* haptics are optional */ }
+    tg()?.HapticFeedback?.impactOccurred(style);
+  } catch {
+    /* haptics are a nicety, never a requirement */
+  }
 }
 
-function readInitData() {
-  if (tg && tg.initData) return tg.initData;
-  const hash = window.location.hash.replace(/^#/, '');
-  if (hash) {
-    const params = new URLSearchParams(hash);
-    const value = params.get('tgWebAppData');
-    if (value) return value;
+function guestKey() {
+  try {
+    const existing = localStorage.getItem('coinvera_guest');
+    if (existing && /^[A-Za-z0-9-]{8,64}$/.test(existing)) return existing;
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const key = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem('coinvera_guest', key);
+    return key;
+  } catch {
+    return '';
   }
-  return new URLSearchParams(window.location.search).get('initData') || '';
 }
 
-function deviceId() {
-  const key = 'coinvera_device';
-  let id = '';
-  try { id = localStorage.getItem(key) || ''; } catch { /* storage blocked */ }
-  if (!/^[A-Za-z0-9-]{8,64}$/.test(id)) {
-    const raw = typeof crypto !== 'undefined' && crypto.randomUUID
-      ? crypto.randomUUID()
-      : `dev${Date.now()}${Math.random().toString(16).slice(2)}`;
-    id = raw.replace(/[^A-Za-z0-9-]/g, '').slice(0, 64);
-    try { localStorage.setItem(key, id); } catch { /* storage blocked */ }
-  }
-  return id;
+function initData() {
+  return (tg() && tg().initData) || '';
 }
 
 async function api(path, { method = 'GET', body } = {}) {
   const headers = { 'content-type': 'application/json' };
-  if (state.initData) headers['x-telegram-init-data'] = state.initData;
-  else headers['x-coinvera-guest'] = deviceId();
-  const response = await fetch(path, {
+  const signed = initData();
+  if (signed) headers['x-telegram-init-data'] = signed;
+  const guest = guestKey();
+  if (guest) headers['x-coinvera-guest'] = guest;
+  const res = await fetch(path, {
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined,
   });
-  let data = null;
-  try { data = await response.json(); } catch { data = { ok: false, error: 'bad_response' }; }
-  if (!response.ok || data.ok === false) {
-    const error = new Error(data.error || `http_${response.status}`);
-    error.status = response.status;
-    error.data = data;
-    throw error;
-  }
-  return data;
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, data };
 }
 
-/* ---------------- rendering ---------------- */
+/* ---------------- formatting ---------------- */
 
-function activityRow(item) {
-  const li = document.createElement('li');
-  const main = document.createElement('div');
-  main.className = 'row-main';
-  const title = document.createElement('span');
-  title.className = 'row-title';
-  title.textContent = item.title;
-  const sub = document.createElement('span');
-  sub.className = 'row-sub';
-  sub.textContent = shortDate(item.createdAt);
-  main.append(title, sub);
+const fmtCoins = (value) => Math.round(Number(value || 0)).toLocaleString('en-US');
+const fmtUsd = (value) => Number(value || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-  const value = document.createElement('span');
-  if (!item.amount || item.unit === 'WALLET') {
-    value.className = 'row-value';
-    value.textContent = '—';
-  } else {
-    const isPoints = item.unit === 'POINTS';
-    value.className = `row-value ${isPoints ? 'pos' : 'neg'}`;
-    value.textContent = isPoints ? `+${fmt(item.amount)} pts` : `+${fmt(item.amount)} USD`;
-  }
-  li.append(main, value);
-  return li;
+function remaining(bonus) {
+  if (!bonus || !bonus.expiresAt) return { expired: true, label: 'Expired' };
+  const ms = Math.max(0, new Date(bonus.expiresAt).getTime() - Date.now());
+  if (ms <= 0) return { expired: true, label: 'Expired' };
+  const d = Math.floor(ms / 86400000);
+  const h = Math.floor((ms % 86400000) / 3600000);
+  const m = Math.floor((ms % 3600000) / 60000);
+  const s = Math.floor((ms % 60000) / 1000);
+  return { expired: false, label: `${d}d ${h}h ${m}m ${s}s` };
 }
 
-function fillList(container, items, emptyText) {
-  container.replaceChildren();
-  if (!items || !items.length) {
-    const li = document.createElement('li');
-    li.className = 'empty';
-    li.textContent = emptyText;
-    container.append(li);
-    return;
-  }
-  items.forEach((item) => container.append(activityRow(item)));
+let toastTimer = null;
+function toast(message) {
+  const el = $('toast');
+  if (!el) return;
+  el.textContent = message;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
 }
 
-function renderTasks() {
-  const list = $('task-list');
-  const tasks = state.data.tasks || [];
-  list.replaceChildren();
+/* ---------------- painting ---------------- */
 
-  if (!tasks.length) {
-    const p = document.createElement('p');
-    p.className = 'empty';
-    p.textContent = 'New tasks are added regularly. Check back soon.';
-    list.append(p);
-    return;
-  }
+function paintBalances() {
+  const coinText = fmtCoins(state.coin);
+  const tapText = `${fmtCoins(state.taps)} ${state.taps === 1 ? 'tap' : 'taps'}`;
 
-  tasks.forEach((task) => {
-    const card = document.createElement('div');
-    card.className = `task${task.completed ? ' done' : ''}`;
+  const hero = $('coin-balance');
+  if (hero) hero.textContent = coinText;
+  const heroTaps = $('tap-count');
+  if (heroTaps) heroTaps.textContent = tapText;
 
-    const icon = document.createElement('div');
-    icon.className = 'task-icon';
-    icon.textContent = task.completed ? '✅' : '🎯';
+  const balCoin = $('coin-balance-balance');
+  if (balCoin) balCoin.textContent = coinText;
+  const balTaps = $('tap-count-balance');
+  if (balTaps) balTaps.textContent = tapText;
 
-    const body = document.createElement('div');
-    body.className = 'task-body';
+  const profileCoins = $('profile-coins');
+  if (profileCoins) profileCoins.textContent = coinText;
+}
 
-    const title = document.createElement('h4');
-    title.textContent = task.title;
+function paintBonus() {
+  const bonus = state.bonus;
+  const amount = bonus ? bonus.amount : 0;
+  const expired = !bonus || !bonus.active;
+  const statusText = expired ? 'Expired' : 'Active';
+  const expiry = bonus && bonus.expiresAt ? new Date(bonus.expiresAt).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }) : '—';
 
-    const desc = document.createElement('p');
-    desc.textContent = task.description;
-
-    const meta = document.createElement('div');
-    meta.className = 'task-meta';
-
-    const reward = document.createElement('span');
-    reward.className = 'reward';
-    reward.textContent = `+${fmt(task.rewardPoints)} Active Points`;
-    meta.append(reward);
-
-    if (task.completed) {
-      const done = document.createElement('span');
-      done.className = 'claimed';
-      done.textContent = '✓ Completed';
-      meta.append(done);
-    } else {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.textContent = task.actionLabel || 'Complete';
-      button.addEventListener('click', () => claimTask(task.code, button));
-      meta.append(button);
+  for (const suffix of ['home', 'balance']) {
+    const amountEl = $(`bonus-amount-${suffix}`);
+    if (amountEl) amountEl.textContent = `$${fmtUsd(amount)}`;
+    const statusEl = $(`bonus-status-${suffix}`);
+    if (statusEl) statusEl.textContent = statusText;
+    const expiryEl = $(`bonus-expiry-${suffix}`);
+    if (expiryEl) expiryEl.textContent = expired ? 'This bonus has expired' : `Expires ${expiry}`;
+    const labelEl = $(`bonus-label-${suffix}`);
+    if (labelEl) {
+      labelEl.textContent = expired ? 'EXPIRED' : 'ACTIVE';
+      labelEl.classList.toggle('chip-active', !expired);
+      labelEl.classList.toggle('chip-expired', expired);
     }
-
-    body.append(title, desc, meta);
-    card.append(icon, body);
-    list.append(card);
-  });
-}
-
-function renderReferrals() {
-  const { referrals, user } = state.data;
-  $('referral-code').textContent = referrals.code || user.referralCode || '—';
-  $('referral-count').textContent = fmt(referrals.count);
-  $('referral-points').textContent = fmt(referrals.pointsEarned);
-
-  const list = $('referral-list');
-  list.replaceChildren();
-  if (!referrals.items || !referrals.items.length) {
-    const li = document.createElement('li');
-    li.className = 'empty';
-    li.textContent = 'No referrals yet — share your code to start earning.';
-    list.append(li);
-    return;
   }
-  referrals.items.forEach((item) => {
-    const li = document.createElement('li');
-    const main = document.createElement('div');
-    main.className = 'row-main';
-    const title = document.createElement('span');
-    title.className = 'row-title';
-    title.textContent = item.username ? `@${item.username}` : item.name;
-    const sub = document.createElement('span');
-    sub.className = 'row-sub';
-    sub.textContent = `Joined ${shortDate(item.joinedAt)}`;
-    main.append(title, sub);
-    const value = document.createElement('span');
-    value.className = 'row-value pos';
-    value.textContent = `+${fmt(item.rewardPoints)} pts`;
-    li.append(main, value);
-    list.append(li);
-  });
+
+  const profileBonus = $('profile-bonus');
+  if (profileBonus) profileBonus.textContent = `$${fmtUsd(amount)}`;
+  const profileStatus = $('profile-bonus-status');
+  if (profileStatus) profileStatus.textContent = statusText;
 }
 
-function renderAdmin() {
-  const admin = state.data.admin;
-  if (!admin) return;
-  $('admin-id').textContent = `Telegram ID ${state.data.config.adminTelegramId}`;
+function paintCountdown() {
+  const { expired, label } = remaining(state.bonus);
+  for (const id of ['bonus-countdown-home', 'bonus-countdown-balance']) {
+    const el = $(id);
+    if (!el) continue;
+    el.textContent = expired ? 'Expired' : label;
+    el.classList.toggle('is-expired', expired);
+  }
+  if (expired && state.bonus && state.bonus.active) {
+    state.bonus = { ...state.bonus, active: false, status: 'Expired' };
+    paintBonus();
+  }
+}
 
-  const cards = [
-    ['Total users', admin.totalUsers, 'emerald'],
-    ['New today', admin.registrationsToday, ''],
-    ['Tasks completed', admin.tasksCompleted, ''],
-    ['Referrals', admin.totalReferrals, ''],
-    ['Rewards issued', admin.rewardsIssued, 'gold'],
-    ['Points issued', admin.rewardPointsIssued, 'gold'],
-    ['Support messages', admin.supportMessages, ''],
-    ['Open support', admin.openSupportMessages, ''],
-    ['Pending withdrawals', admin.pendingWithdrawals, ''],
-    ['Pending amount', `${fmt(admin.pendingWithdrawalAmount)} A`, 'gold'],
-    ['Total Active', `${fmt(admin.totalActiveBalance)} A`, 'emerald'],
-    ['Total points', fmt(admin.totalPoints), ''],
+function paintConditions() {
+  const list = $('bonus-conditions');
+  if (!list) return;
+  const giveaway = (state.session && state.session.config && state.session.config.giveaway) || {};
+  const limit = Number(giveaway.limit || 10000).toLocaleString('en-US');
+  const max = Number(giveaway.maxBonus || 1000).toLocaleString('en-US');
+  const days = Number(giveaway.days || 7);
+  const min = Number((state.session && state.session.config && state.session.config.minWithdrawal) || 100).toLocaleString('en-US');
+  const items = [
+    `The Active Bonus is a random giveaway reward for one of the first ${limit} registered members, up to $${max}.`,
+    `It stays ACTIVE for ${days} days from registration, then expires and can no longer be claimed.`,
+    'Coinvera Balance (coins from tapping) and Active Bonus are separate and are never added together.',
+    `Only the Active Bonus is withdrawable, from $${min}, and only after you connect a wallet in the bot.`,
+    'Every withdrawal is reviewed before it is sent to your connected wallet.',
   ];
+  list.innerHTML = items.map((text) => `<li>${text}</li>`).join('');
+}
 
-  const grid = $('admin-grid');
-  grid.replaceChildren();
-  cards.forEach(([label, value, tone]) => {
-    const card = document.createElement('div');
-    card.className = `stat-card ${tone}`.trim();
-    const span = document.createElement('span');
-    span.textContent = label;
-    const b = document.createElement('b');
-    b.textContent = typeof value === 'number' ? fmt(value) : String(value);
-    card.append(span, b);
-    grid.append(card);
-  });
-
-  const users = $('admin-users');
-  users.replaceChildren();
-  (admin.recentUsers || []).forEach((row) => {
-    const li = document.createElement('li');
-    const main = document.createElement('div');
-    main.className = 'row-main';
-    const title = document.createElement('span');
-    title.className = 'row-title';
-    title.textContent = row.username ? `@${row.username}` : row.name;
-    const sub = document.createElement('span');
-    sub.className = 'row-sub';
-    sub.textContent = `ID ${row.telegramId} · ${row.referralCode} · ${shortDate(row.joinedAt)}`;
-    main.append(title, sub);
-    const value = document.createElement('span');
-    value.className = 'row-value';
-    value.textContent = `${fmt(row.activeBalance)} A`;
-    li.append(main, value);
-    users.append(li);
-  });
-
-  const support = $('admin-support');
-  support.replaceChildren();
-  if (!(admin.supportItems || []).length) {
-    const li = document.createElement('li');
-    li.className = 'empty';
-    li.textContent = 'No support messages yet.';
-    support.append(li);
-  } else {
-    admin.supportItems.forEach((row) => {
-      const li = document.createElement('li');
-      const main = document.createElement('div');
-      main.className = 'row-main';
-      const title = document.createElement('span');
-      title.className = 'row-title';
-      title.textContent = row.message.length > 60 ? `${row.message.slice(0, 60)}…` : row.message;
-      const sub = document.createElement('span');
-      sub.className = 'row-sub';
-      sub.textContent = `${row.username ? `@${row.username}` : row.name} · ${shortDate(row.createdAt)}`;
-      main.append(title, sub);
-      const value = document.createElement('span');
-      value.className = 'row-value';
-      value.textContent = row.status;
-      li.append(main, value);
-      support.append(li);
-    });
+function paintTasks() {
+  const wrap = $('task-list');
+  if (!wrap) return;
+  const tasks = (state.session && state.session.tasks) || [];
+  if (!tasks.length) {
+    wrap.innerHTML = '<article class="card"><p class="tiny">No tasks available right now. Check back soon.</p></article>';
+    return;
   }
+  wrap.innerHTML = tasks
+    .map((task) => {
+      const done = Boolean(task.completed);
+      return `
+        <article class="task-item">
+          <div>
+            <strong>${task.title}</strong>
+            <small>${task.completed ? 'Completed' : `+${task.reward_points} points`}</small>
+          </div>
+          <button class="btn${done ? '' : ' btn-primary'}" data-task="${task.code}" ${done ? 'disabled' : ''}>
+            ${done ? 'Done' : 'Claim'}
+          </button>
+        </article>`;
+    })
+    .join('');
+}
 
-  const withdrawals = $('admin-withdrawals');
-  withdrawals.replaceChildren();
-  if (!(admin.withdrawalItems || []).length) {
-    const li = document.createElement('li');
-    li.className = 'empty';
-    li.textContent = 'No withdrawal requests.';
-    withdrawals.append(li);
-  } else {
-    admin.withdrawalItems.forEach((row) => {
-      const li = document.createElement('li');
-      const main = document.createElement('div');
-      main.className = 'row-main';
-      const title = document.createElement('span');
-      title.className = 'row-title';
-      title.textContent = `${fmt(row.amount)} Active · ${row.network}`;
-      const sub = document.createElement('span');
-      sub.className = 'row-sub';
-      sub.textContent = `${row.username ? `@${row.username}` : row.telegramId} · ${row.address.slice(0, 10)}…`;
-      main.append(title, sub);
-      const value = document.createElement('span');
-      value.className = 'row-value';
-      value.textContent = row.status;
-      li.append(main, value);
-      withdrawals.append(li);
-    });
+function paintReferral() {
+  const session = state.session;
+  if (!session) return;
+  const code = (session.referrals && session.referrals.code) || '—';
+  const link = (session.referrals && session.referrals.link) || '—';
+  const codeEl = $('referral-code');
+  if (codeEl) codeEl.textContent = code;
+  const linkEl = $('referral-link');
+  if (linkEl) linkEl.textContent = link;
+  const countEl = $('referral-count');
+  if (countEl) countEl.textContent = fmtCoins((session.referrals && session.referrals.count) || 0);
+  const tasksEl = $('referral-tasks');
+  if (tasksEl) tasksEl.textContent = fmtCoins((session.summary && session.summary.tasksCompleted) || 0);
+}
+
+function paintProfile() {
+  const user = state.session && state.session.user;
+  if (!user) return;
+  const name = user.displayName || 'COINVERA user';
+  const nameEl = $('profile-name');
+  if (nameEl) nameEl.textContent = name;
+  const initialEl = $('profile-initial');
+  if (initialEl) initialEl.textContent = (name.trim()[0] || 'C').toUpperCase();
+  const idEl = $('profile-id');
+  if (idEl) idEl.textContent = `Telegram ID ${user.telegramId}`;
+  const walletEl = $('profile-wallet');
+  if (walletEl) {
+    walletEl.textContent = user.walletAddress
+      ? `${user.walletAddress.slice(0, 6)}…${user.walletAddress.slice(-4)} (${user.walletNetwork || 'wallet'})`
+      : 'Not connected';
+  }
+  const joinedEl = $('profile-joined');
+  if (joinedEl) {
+    joinedEl.textContent = user.joinedAt ? new Date(user.joinedAt).toLocaleDateString('en-US', { dateStyle: 'medium' }) : '—';
   }
 }
 
-function render() {
-  const { user, activity, summary, config } = state.data;
-
-  // The BOT_TOKEN setup note is never shown in the app; it belongs in Settings only.
-
-  // home
-  $('home-name').textContent = user.displayName || 'COINVERA user';
-  $('home-balance').textContent = fmt(user.activeBalance);
-  $('home-points').textContent = fmt(user.points);
-  $('home-status').textContent = user.status || 'Active';
-  fillList($('home-activity'), (activity || []).slice(0, 4), 'No activity yet — complete a task to begin.');
-  const openTasks = (state.data.tasks || []).filter((t) => !t.completed).length;
-  $('tile-tasks').textContent = openTasks ? `${openTasks} open` : 'All done';
-  $('tile-referrals').textContent = `${fmt(state.data.referrals.count)} friend${state.data.referrals.count === 1 ? '' : 's'}`;
-
-  // balance
-  $('balance-value').textContent = fmt(user.activeBalance);
-  $('balance-active').textContent = fmt(user.activeBalance);
-  $('balance-points').textContent = fmt(user.points);
-  $('balance-task-points').textContent = fmt(summary.taskPoints);
-  $('balance-min').textContent = fmt(config.minWithdrawal);
-  fillList($('balance-activity'), (activity || []).slice(0, 5), 'No movements yet.');
-
-  // tasks / referral / activity
-  renderTasks();
-  renderReferrals();
-  fillList($('activity-list'), activity || [], 'Your history will appear here.');
-
-  // profile
-  const initial = (user.displayName || 'C').trim().charAt(0).toUpperCase();
-  $('profile-avatar').textContent = initial || 'C';
-  $('profile-name').textContent = user.displayName || 'COINVERA user';
-  $('profile-username').textContent = user.username ? `@${user.username}` : 'No public username';
-  $('profile-status').textContent = user.status || 'Active';
-  $('profile-tgid').textContent = user.telegramId;
-  $('profile-balance').textContent = fmt(user.activeBalance);
-  $('profile-points').textContent = fmt(user.points);
-  $('profile-code').textContent = user.referralCode;
-  $('profile-joined').textContent = shortDate(user.joinedAt);
-  $('profile-wallet').textContent = user.walletAddress
-    ? `${user.walletAddress.slice(0, 6)}…${user.walletAddress.slice(-4)}`
-    : 'Link in the bot';
-  $('profile-admin').classList.toggle('hidden', !user.isAdmin);
-
-  // Wallet linking and withdrawals live in the bot chat, so the Mini App only
-  // points at the bot — it never collects an address or a payout request.
-  const botUrl = config.botUrl || (config.botUsername ? `https://t.me/${config.botUsername}` : '');
-  document.querySelectorAll('[data-bot-link]').forEach((el) => {
-    if (botUrl) el.setAttribute('href', botUrl);
-    el.classList.toggle('hidden', !botUrl);
-  });
-
-  if (user.isAdmin) renderAdmin();
-}
-
-/* ---------------- navigation ---------------- */
-
-function showView(name, { push = true } = {}) {
-  if (!state.data && name !== 'home') return;
-  state.view = name;
-  document.querySelectorAll('.view').forEach((section) => {
-    section.hidden = section.id !== `view-${name}`;
-  });
-  document.querySelectorAll('.tab').forEach((tab) => {
-    tab.classList.toggle('active', tab.dataset.tab === name);
-  });
-  $('back-btn').classList.toggle('hidden', TABS.includes(name));
-  if (name === 'admin' && state.data && state.data.admin) renderAdmin();
-  window.scrollTo({ top: 0, behavior: 'smooth' });
-  try { tg && tg.HapticFeedback && tg.HapticFeedback.selectionChanged(); } catch { /* optional */ }
-  if (push) history.replaceState({ view: name }, '', `#${name}`);
-}
-
-/* ---------------- actions ---------------- */
-
-async function claimTask(code, button) {
-  if (state.busy) return;
-  state.busy = true;
-  button.disabled = true;
-  try {
-    const result = await api('/api/tasks/claim', { method: 'POST', body: { code } });
-    state.data = result;
-    render();
-    haptic('success');
-    toast(`Task complete — +${fmt(result.awarded)} Active Points`);
-  } catch (error) {
-    if (error.data && error.data.tasks) {
-      state.data = error.data;
-      render();
+function paintBotLinks() {
+  const config = (state.session && state.session.config) || {};
+  const url = config.botUrl || (config.botUsername ? `https://t.me/${config.botUsername}` : null);
+  for (const id of ['withdraw-link', 'connect-link']) {
+    const el = $(id);
+    if (!el) continue;
+    if (url) {
+      el.href = url;
+      el.classList.remove('hidden');
+    } else {
+      el.removeAttribute('href');
+      el.classList.add('hidden');
     }
-    const map = {
-      already_completed: 'This task is already completed.',
-      requirement_wallet: 'Wallet linking happens in the bot — open it and tap 🔐 Connect Wallet.',
-      requirement_referral: 'Invite at least one friend first.',
-      requirement_profile: 'Complete your Telegram profile first.',
-      task_not_found: 'That task is no longer available.',
-    };
-    haptic('error');
-    toast(map[error.message] || 'Could not claim this task right now.', true);
-    if (error.message === 'requirement_referral') showView('referral');
-  } finally {
-    state.busy = false;
-    button.disabled = false;
   }
 }
 
-async function copyText(text) {
+function paintAdmin() {
+  const card = $('admin-card');
+  const content = $('admin-content');
+  if (!card || !content) return;
+  const admin = state.session && state.session.admin;
+  if (!admin) {
+    card.classList.add('hidden');
+    return;
+  }
+  card.classList.remove('hidden');
+  const rows = [
+    ['Total users', admin.totalUsers],
+    ['Registrations today', admin.registrationsToday],
+    ['Tasks completed', admin.tasksCompleted],
+    ['Referrals', admin.totalReferrals],
+    ['Pending withdrawals', admin.pendingWithdrawals],
+  ];
+  content.innerHTML = rows
+    .map(([label, value]) => `<div class="kv"><div><dt>${label}</dt><dd>${fmtCoins(value)}</dd></div></div>`)
+    .join('');
+}
+
+function paintAll() {
+  paintBalances();
+  paintBonus();
+  paintCountdown();
+  paintConditions();
+  paintTasks();
+  paintReferral();
+  paintProfile();
+  paintBotLinks();
+  paintAdmin();
+}
+
+/* ---------------- tapping ---------------- */
+
+function spawnFloat(event) {
+  const layer = $('tap-layer');
+  const stage = document.querySelector('.tap-stage');
+  if (!layer || !stage) return;
+  const rect = stage.getBoundingClientRect();
+  const x = (event && event.clientX ? event.clientX - rect.left : rect.width / 2);
+  const y = (event && event.clientY ? event.clientY - rect.top : rect.height / 2);
+
+  const plus = document.createElement('span');
+  plus.className = 'float-plus';
+  plus.textContent = '+1';
+  plus.style.left = `${x}px`;
+  plus.style.top = `${y}px`;
+  layer.appendChild(plus);
+  setTimeout(() => plus.remove(), 900);
+
+  for (let i = 0; i < 4; i += 1) {
+    const spark = document.createElement('span');
+    spark.className = 'spark';
+    const angle = Math.random() * Math.PI * 2;
+    const distance = 40 + Math.random() * 40;
+    spark.style.left = `${x}px`;
+    spark.style.top = `${y}px`;
+    spark.style.setProperty('--dx', `${Math.cos(angle) * distance}px`);
+    spark.style.setProperty('--dy', `${Math.sin(angle) * distance}px`);
+    layer.appendChild(spark);
+    setTimeout(() => spark.remove(), 700);
+  }
+}
+
+function bumpCoin() {
+  const coin = $('tap-coin');
+  if (!coin) return;
+  coin.classList.remove('bump');
+  // Force a reflow so the animation restarts on every rapid tap.
+  void coin.offsetWidth;
+  coin.classList.add('bump');
+}
+
+function scheduleFlush() {
+  if (state.flushTimer) return;
+  state.flushTimer = setTimeout(() => {
+    state.flushTimer = null;
+    flushTaps();
+  }, 320);
+}
+
+async function flushTaps() {
+  if (state.flushing || state.pendingTaps <= 0) return;
+  state.flushing = true;
+  const count = Math.min(state.pendingTaps, state.maxPerRequest);
+  state.pendingTaps -= count;
   try {
-    await navigator.clipboard.writeText(text);
-    return true;
+    const { status, data } = await api('/api/tap', { method: 'POST', body: { count } });
+    if (status === 200 && data.ok) {
+      state.coin = data.coinBalance;
+      state.taps = data.taps;
+      if (data.bonus) state.bonus = data.bonus;
+      paintBalances();
+      paintBonus();
+      paintCountdown();
+    } else {
+      state.pendingTaps += count;
+      if (status === 401) toast('Open COINVERA from the bot to save your taps.');
+      else if (status === 429) toast('Slow down a little — taps are catching up.');
+    }
   } catch {
-    const area = document.createElement('textarea');
-    area.value = text;
-    area.setAttribute('readonly', '');
-    area.style.position = 'fixed';
-    area.style.opacity = '0';
-    document.body.append(area);
-    area.select();
-    let ok = false;
-    try { ok = document.execCommand('copy'); } catch { ok = false; }
-    area.remove();
-    return ok;
+    state.pendingTaps += count;
+  } finally {
+    state.flushing = false;
+    if (state.pendingTaps > 0) scheduleFlush();
   }
 }
 
-async function copyCode() {
-  const code = state.data.referrals.code;
-  const ok = await copyText(code);
-  haptic(ok ? 'success' : 'error');
-  toast(ok ? `Referral code ${code} copied` : 'Could not copy — long-press to select the code.', !ok);
+function onTap(event) {
+  event.preventDefault();
+  state.coin += 1;
+  state.taps += 1;
+  state.pendingTaps += 1;
+  spawnFloat(event);
+  bumpCoin();
+  haptic('light');
+  paintBalances();
+  scheduleFlush();
 }
 
-function shareCode() {
-  const { code, link } = state.data.referrals;
-  const text = `Join me on COINVERA and claim your Active welcome bonus. Use my code ${code}`;
-  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}`;
-  try {
-    if (tg && tg.openTelegramLink) {
-      tg.openTelegramLink(shareUrl);
+/* ---------------- views ---------------- */
+
+function showView(name) {
+  state.view = name;
+  for (const section of document.querySelectorAll('.view')) {
+    section.classList.toggle('hidden', section.id !== `view-${name}`);
+  }
+  for (const tab of document.querySelectorAll('.tab')) {
+    tab.classList.toggle('is-active', tab.dataset.view === name);
+  }
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+/* ---------------- events ---------------- */
+
+function wireEvents() {
+  const coin = $('tap-coin');
+  if (coin) {
+    coin.addEventListener('pointerdown', onTap);
+    coin.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') onTap(event);
+    });
+  }
+
+  for (const tab of document.querySelectorAll('.tab')) {
+    tab.addEventListener('click', () => {
+      haptic('soft');
+      showView(tab.dataset.view);
+    });
+  }
+
+  document.addEventListener('click', async (event) => {
+    const claim = event.target.closest('[data-task]');
+    if (claim) {
+      const code = claim.dataset.task;
+      claim.disabled = true;
+      const { status, data } = await api('/api/tasks/claim', { method: 'POST', body: { code } });
+      if (status === 200 && data.ok) {
+        state.session = data;
+        state.coin = data.user.coinBalance;
+        state.taps = data.user.taps;
+        state.bonus = data.user.bonus;
+        paintAll();
+        toast(`Task complete — +${data.awarded} points`);
+        haptic('medium');
+      } else {
+        claim.disabled = false;
+        toast('That task could not be claimed.');
+      }
       return;
     }
-  } catch { /* fall through */ }
-  window.open(shareUrl, '_blank', 'noopener');
+
+    if (event.target.closest('#copy-code')) {
+      const code = ($('referral-code') || {}).textContent || '';
+      try {
+        await navigator.clipboard.writeText(code);
+        toast('Referral code copied');
+      } catch {
+        toast(code);
+      }
+      return;
+    }
+
+    if (event.target.closest('#share-link')) {
+      const link = ($('referral-link') || {}).textContent || '';
+      const text = `Join me on COINVERA — tap the coin and claim your giveaway bonus: ${link}`;
+      if (tg()?.openTelegramLink) {
+        tg().openTelegramLink(`https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent('Join me on COINVERA')}`);
+      } else if (navigator.share) {
+        navigator.share({ title: 'COINVERA', text }).catch(() => {});
+      } else {
+        toast(link);
+      }
+    }
+  });
 }
 
 /* ---------------- boot ---------------- */
 
-function wireEvents() {
-  document.querySelectorAll('[data-go]').forEach((button) => {
-    button.addEventListener('click', () => showView(button.dataset.go));
-  });
-  document.querySelectorAll('[data-tab]').forEach((tab) => {
-    tab.addEventListener('click', () => showView(tab.dataset.tab));
-  });
-  $('back-btn').addEventListener('click', () => showView('home'));
-  $('copy-code').addEventListener('click', copyCode);
-  $('share-code').addEventListener('click', shareCode);
-}
-
 async function boot() {
-  if (tg) {
-    try {
-      tg.ready();
-      tg.expand();
-      tg.setHeaderColor && tg.setHeaderColor('#05070a');
-      tg.setBackgroundColor && tg.setBackgroundColor('#05070a');
-      tg.disableVerticalSwipes && tg.disableVerticalSwipes();
-    } catch { /* older Telegram clients */ }
+  const webapp = tg();
+  try {
+    webapp?.ready();
+    webapp?.expand();
+    webapp?.setHeaderColor?.('#080b16');
+    webapp?.setBackgroundColor?.('#080b16');
+    webapp?.disableVerticalSwipes?.();
+  } catch {
+    /* older Telegram clients lack some of these methods */
   }
 
-  state.initData = readInitData();
   wireEvents();
 
-  try {
-    const data = await api('/api/session');
-    state.data = data;
-    $('loading').classList.add('hidden');
-    $('views').classList.remove('hidden');
-    if (data.guest) {
-      const banner = $('guest-banner');
-      if (banner) banner.classList.remove('hidden');
-    }
-    render();
-    const fromHash = window.location.hash.replace(/^#/, '');
-    showView(TABS.concat(['referral', 'activity']).includes(fromHash) ? fromHash : 'home', { push: false });
-  } catch (error) {
-    if (error.status === 401 && state.initData && !boot.guestRetry) {
-      // Telegram sign-in could not be verified (for example the bot domain is
-      // not registered in BotFather yet). Fall back to a device-scoped guest
-      // session so the app still opens instead of dead-ending on one screen.
-      boot.guestRetry = true;
-      state.initData = '';
-      $('auth-error').classList.add('hidden');
-      $('loading').classList.remove('hidden');
-      return boot();
-    }
-    $('loading').classList.add('hidden');
-    $('auth-error').classList.remove('hidden');
-    const detail = error.data || {};
-    const reason = detail.error || error.message || 'unknown';
-    if (error.status === 401) {
-      $('auth-error-text').textContent =
-        detail.message || 'COINVERA verifies every account with Telegram. Open the app from the bot button to continue.';
-    } else {
-      $('auth-error-text').textContent = 'The service is temporarily unavailable. Please reopen the app in a moment.';
-    }
-    const reasonEl = $('auth-error-reason');
-    if (reasonEl) {
-      const fields = detail.diagnostics && detail.diagnostics.fields && detail.diagnostics.fields.length
-        ? ` \u00b7 fields: ${detail.diagnostics.fields.join(', ')}`
-        : '';
-      reasonEl.textContent = `Reason: ${reason}${fields}`;
-    }
-    const retry = $('auth-retry');
-    if (retry) retry.addEventListener('click', () => window.location.reload());
+  const { status, data } = await api('/api/session');
+  if (status !== 200 || !data.ok) {
+    $('boot')?.classList.add('hide');
+    toast(data.message || 'Open COINVERA from the bot to load your account.');
+    return;
   }
+
+  state.session = data;
+  state.coin = data.user.coinBalance || 0;
+  state.taps = data.user.taps || 0;
+  state.bonus = data.user.bonus || null;
+
+  if (data.guest || !initData()) {
+    const banner = $('guest-banner');
+    if (banner) banner.classList.remove('hidden');
+  }
+
+  paintAll();
+  setInterval(paintCountdown, 1000);
+  $('boot')?.classList.add('hide');
 }
 
-boot();
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && state.pendingTaps > 0) flushTaps();
+});
+
+boot().catch(() => {
+  $('boot')?.classList.add('hide');
+  toast('Could not load COINVERA. Close and reopen the app.');
+});
