@@ -2,15 +2,75 @@ import crypto from 'node:crypto';
 import { db, nowIso, transaction } from './db.js';
 
 export const ADMIN_TELEGRAM_ID = String(process.env.ADMIN_TELEGRAM_ID || '8463629333');
-export const SIGNUP_MIN = 5000;
-export const SIGNUP_MAX = 10000;
+// Giveaway campaign: the first 10,000 registered members are eligible for a
+// randomly assigned Active bonus. $1,000 is the advertised ceiling and lower
+// amounts are far more likely, so nobody is promised a top-tier reward.
+export const GIVEAWAY_LIMIT = 10000;
+export const BONUS_MAX = 1000;
+export const BONUS_MIN = 25;
+export const BONUS_DAYS = 7;
+export const SIGNUP_MIN = BONUS_MIN;
+export const SIGNUP_MAX = BONUS_MAX;
 export const REFERRAL_REWARD_POINTS = 500;
-export const MIN_WITHDRAWAL = 1000;
+export const MIN_WITHDRAWAL = 100;
 export const UNIT = 'USD';
+// Coins credited to the Coinvera balance for one tap of the coin.
+export const TAP_COIN = 1;
 
-function randomSignupBonus() {
-  const steps = Math.floor((SIGNUP_MAX - SIGNUP_MIN) / 50);
-  return SIGNUP_MIN + crypto.randomInt(0, steps + 1) * 50;
+export const BONUS_TIERS = [
+  { amount: 25, weight: 26 },
+  { amount: 50, weight: 22 },
+  { amount: 100, weight: 18 },
+  { amount: 150, weight: 12 },
+  { amount: 250, weight: 9 },
+  { amount: 500, weight: 6 },
+  { amount: 750, weight: 4 },
+  { amount: 1000, weight: 3 },
+];
+
+/** Weighted random pick: small amounts are common, the $1,000 ceiling is rare. */
+export function randomBonus() {
+  const total = BONUS_TIERS.reduce((sum, tier) => sum + tier.weight, 0);
+  let roll = crypto.randomInt(0, total);
+  for (const tier of BONUS_TIERS) {
+    if (roll < tier.weight) return tier.amount;
+    roll -= tier.weight;
+  }
+  return BONUS_MIN;
+}
+
+export function bonusExpiryFrom(date = new Date()) {
+  return new Date(date.getTime() + BONUS_DAYS * 24 * 60 * 60 * 1000).toISOString();
+}
+
+/**
+ * The Active bonus is a giveaway amount with a seven-day window. It is reported
+ * separately from the tapping balance and never added to it.
+ */
+export function bonusInfo(user) {
+  const amount = Number(user.bonus_amount ?? user.active_balance ?? 0);
+  const expiresAt = user.bonus_expires_at || null;
+  const expiresMs = expiresAt ? new Date(expiresAt).getTime() : NaN;
+  const remaining = Number.isFinite(expiresMs) ? Math.max(0, expiresMs - Date.now()) : 0;
+  const expired = user.bonus_status === 'expired' || (Number.isFinite(expiresMs) && remaining <= 0);
+  const days = Math.floor(remaining / 86400000);
+  const hours = Math.floor((remaining % 86400000) / 3600000);
+  const minutes = Math.floor((remaining % 3600000) / 60000);
+  return {
+    label: 'ACTIVE',
+    amount: Number(amount.toFixed(2)),
+    status: expired ? 'Expired' : 'Active',
+    active: !expired && amount > 0,
+    assignedAt: user.bonus_assigned_at ?? null,
+    expiresAt,
+    expiresLabel: expiresAt ? new Date(expiresAt).toISOString().slice(0, 10) : null,
+    msRemaining: remaining,
+    daysRemaining: days,
+    hoursRemaining: hours,
+    minutesRemaining: minutes,
+    countdown: expired ? 'Expired' : `${days}d ${hours}h ${minutes}m`,
+    windowDays: BONUS_DAYS,
+  };
 }
 
 function makeReferralCode() {
@@ -46,7 +106,12 @@ export function publicUser(user) {
     firstName: user.first_name ?? null,
     lastName: user.last_name ?? null,
     displayName,
+    // Two balances that are never combined: coins earned by tapping and the
+    // Active bonus assigned by the giveaway.
     activeBalance: Number(user.active_balance.toFixed(2)),
+    coinBalance: Math.round(Number(user.coin_balance || 0)),
+    taps: Number(user.tap_count || 0),
+    bonus: bonusInfo(user),
     points: user.points,
     referralCode: user.referral_code,
     walletAddress: user.wallet_address ?? null,
@@ -81,9 +146,14 @@ export function getOrCreateUser(profile, { referralCode = null, isAdmin = false 
   }
 
   return transaction(() => {
-    const bonus = randomSignupBonus();
     const code = makeReferralCode();
     const now = nowIso();
+    // Registration position decides giveaway eligibility: only the first 10,000
+    // members are inside the campaign.
+    const position = Number(db.prepare('SELECT COUNT(*) AS total FROM users').get().total) + 1;
+    const eligible = position <= GIVEAWAY_LIMIT;
+    const bonus = eligible ? randomBonus() : 0;
+    const expiresAt = eligible ? bonusExpiryFrom(new Date(now)) : null;
 
     let referrer = null;
     if (referralCode) {
@@ -94,8 +164,9 @@ export function getOrCreateUser(profile, { referralCode = null, isAdmin = false 
     const isAdminUser = isAdmin || telegramId === ADMIN_TELEGRAM_ID ? 1 : 0;
     const info = db.prepare(`
       INSERT INTO users (telegram_id, username, first_name, last_name, language_code, is_premium,
-        referral_code, referred_by, active_balance, points, is_admin, created_at, last_seen_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+        referral_code, referred_by, active_balance, coin_balance, tap_count, bonus_amount,
+        bonus_assigned_at, bonus_expires_at, bonus_status, points, is_admin, created_at, last_seen_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, 0, ?, ?, ?)
     `).run(
       telegramId,
       profile.username ?? null,
@@ -106,13 +177,23 @@ export function getOrCreateUser(profile, { referralCode = null, isAdmin = false 
       code,
       referrer ? referrer.id : null,
       bonus,
+      bonus,
+      now,
+      expiresAt,
+      eligible ? 'active' : 'ineligible',
       isAdminUser,
       now,
       now,
     );
 
     const userId = Number(info.lastInsertRowid);
-    addActivity(userId, 'signup_bonus', 'Account activated — welcome bonus', bonus, UNIT);
+    addActivity(
+      userId,
+      'signup_bonus',
+      eligible ? 'Giveaway bonus assigned — Active' : 'Account activated',
+      bonus,
+      UNIT,
+    );
 
     if (referrer) {
       db.prepare('INSERT INTO referrals (referrer_id, referred_id, reward_points, created_at) VALUES (?, ?, ?, ?)')
@@ -121,7 +202,14 @@ export function getOrCreateUser(profile, { referralCode = null, isAdmin = false 
       addActivity(referrer.id, `referral_bonus:${userId}`, 'Referral bonus — friend joined', REFERRAL_REWARD_POINTS, 'POINTS');
     }
 
-    return { user: getUserById(userId), isNew: true, bonus, referredBy: referrer ? referrer.id : null };
+    return {
+      user: getUserById(userId),
+      isNew: true,
+      bonus,
+      position,
+      eligible,
+      referredBy: referrer ? referrer.id : null,
+    };
   });
 }
 
@@ -261,6 +349,9 @@ export function requestWithdrawal(userId, { amount, address, network }) {
   const user = getUserById(userId);
   if (!user) return { ok: false, error: 'user_not_found' };
 
+  // An expired bonus is no longer available, so it cannot be paid out.
+  if (!bonusInfo(user).active) return { ok: false, error: 'bonus_expired' };
+
   const value = Number(amount);
   if (!Number.isFinite(value) || value <= 0) return { ok: false, error: 'amount_invalid' };
   if (value < MIN_WITHDRAWAL) return { ok: false, error: 'amount_below_minimum' };
@@ -278,6 +369,30 @@ export function requestWithdrawal(userId, { amount, address, network }) {
   });
 
   return { ok: true, user: getUserById(userId) };
+}
+
+export const MAX_TAPS_PER_REQUEST = 50;
+
+/** Credits coins earned by tapping the Coinvera coin. Never touches the bonus. */
+export function addCoins(userId, taps = 1) {
+  const count = Math.floor(Number(taps));
+  if (!Number.isFinite(count) || count < 1) return { ok: false, error: 'taps_invalid' };
+  const capped = Math.min(count, MAX_TAPS_PER_REQUEST);
+
+  const user = getUserById(userId);
+  if (!user) return { ok: false, error: 'user_not_found' };
+
+  db.prepare('UPDATE users SET coin_balance = coin_balance + ?, tap_count = tap_count + ? WHERE id = ?')
+    .run(capped * TAP_COIN, capped, userId);
+
+  const updated = getUserById(userId);
+  return {
+    ok: true,
+    added: capped * TAP_COIN,
+    coinBalance: Math.round(Number(updated.coin_balance || 0)),
+    taps: Number(updated.tap_count || 0),
+    bonus: bonusInfo(updated),
+  };
 }
 
 export function getAdminStats() {

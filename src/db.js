@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS users (
   referral_code TEXT NOT NULL UNIQUE,
   referred_by INTEGER,
   active_balance REAL NOT NULL DEFAULT 0,
+  coin_balance REAL NOT NULL DEFAULT 0,
+  tap_count INTEGER NOT NULL DEFAULT 0,
+  bonus_amount REAL,
+  bonus_assigned_at TEXT,
+  bonus_expires_at TEXT,
+  bonus_status TEXT NOT NULL DEFAULT 'active',
   points INTEGER NOT NULL DEFAULT 0,
   wallet_address TEXT,
   wallet_network TEXT,
@@ -98,6 +104,41 @@ CREATE TABLE IF NOT EXISTS kv (
   value TEXT NOT NULL
 );
 `);
+
+// Older databases were created before the two-balance split, and CREATE TABLE IF
+// NOT EXISTS never adds columns to an existing table. Each missing column is added
+// in place so a deployed database keeps its users instead of being recreated.
+function ensureColumns(table, columns) {
+  const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name));
+  for (const [name, definition] of columns) {
+    if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+  }
+}
+
+ensureColumns('users', [
+  ['coin_balance', 'REAL NOT NULL DEFAULT 0'],
+  ['tap_count', 'INTEGER NOT NULL DEFAULT 0'],
+  ['bonus_amount', 'REAL'],
+  ['bonus_assigned_at', 'TEXT'],
+  ['bonus_expires_at', 'TEXT'],
+  ['bonus_status', "TEXT NOT NULL DEFAULT 'active'"],
+]);
+
+// Backfill: before this change the signup amount lived only in active_balance, so
+// that is the member's Active bonus. Its countdown starts from the join date.
+const BONUS_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const unfilled = db.prepare('SELECT id, created_at, active_balance FROM users WHERE bonus_amount IS NULL').all();
+for (const row of unfilled) {
+  const joined = new Date(row.created_at || Date.now());
+  const base = Number.isNaN(joined.getTime()) ? new Date() : joined;
+  db.prepare('UPDATE users SET bonus_amount = ?, bonus_assigned_at = ?, bonus_expires_at = ? WHERE id = ?')
+    .run(
+      Number(row.active_balance || 0),
+      base.toISOString(),
+      new Date(base.getTime() + BONUS_WINDOW_MS).toISOString(),
+      row.id,
+    );
+}
 
 export const TASK_SEED = [
   {
